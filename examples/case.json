@@ -1,0 +1,13 @@
+{
+  "case_id": "synthetic-optics-01",
+  "source": "bench.svg",
+  "language": "bilingual",
+  "font": {"family": "Noto Sans CJK SC", "min_size": 17, "max_size": 25},
+  "protected": [[36,42,1188,222], [36,464,1188,68]],
+  "labels": [
+    {"id":"offset","box":[61,285,328,146],"before":"Ofset  8 um","zh":"横向偏移 8 μm","en":"Lateral offset 8 μm","fill":"#153C5A"},
+    {"id":"phase","box":[466,285,328,146],"before":"Fase +15","zh":"相位差 Δφ = −15°","en":"Phase difference Δφ = −15°","fill":"#075854"},
+    {"id":"delay","box":[871,285,328,146],"before":"Delay 2.0 ms","zh":"参考通道延迟 (2.0 ± 0.1) ms","en":"Reference channel delay (2.0 ± 0.1) ms","fill":"#713B21"}
+  ],
+  "output_contract": {"required":["case_id","status","artifacts","label_checks","sources","uncertainty"]}
+}
