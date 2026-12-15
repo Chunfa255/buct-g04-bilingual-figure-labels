@@ -428,7 +428,7 @@ def locate_anonymous(root, ids, records, areas, folder, original):
     check(shutil.which("inkscape"), "unverified_position", "Anonymous labels require Inkscape")
     probe = copy.deepcopy(root)
     groups = {s:[] for s in wanted}
-    occupied = set(ids) | {r["id"] for r in records}
+    occupied = set(ids) | {r["id"] for r in records if "id" in r}
     for index,node in enumerate(probe.iter(SVG+"text")):
         literal = "".join(node.itertext())
         if literal not in groups:
@@ -483,8 +483,9 @@ def locate_anonymous(root, ids, records, areas, folder, original):
             check(bounds[0]<=x and x+w<=bounds[2] and bounds[1]<=y and y+h<=bounds[3],
                   "partial_target",f"text[{index}] crosses the authorized boundary")
             matches.append((index,key,old_id,geom))
-        check(matches,"outside_target",f"{rec['id']}: no exact match inside authorized box")
-        check(len(matches)==1,"ambiguous_target",f"{rec['id']}: {len(matches)} exact matches in box")
+        label_ref = rec.get("request_id") or f"label[{rec['source_index']}]"
+        check(matches,"outside_target",f"{label_ref}: no exact match inside authorized box")
+        check(len(matches)==1,"ambiguous_target",f"{label_ref}: {len(matches)} exact matches in box")
         index,key,old_id,geom = matches[0]
         check(old_id is None,"id_required",f"text[{index}] has an ID, use the strict interface")
         check(index not in picked,"ambiguous_target","A node cannot be allocated twice")
@@ -571,32 +572,36 @@ def prepare(plan, size, face, kind):
     check(langs, "language", "Choose zh, en, bilingual, zh-en or en-zh")
     items = plan["labels"]
     check(isinstance(items,list) and 1 <= len(items) <= 100,"invalid_input","Provide 1..100 labels")
-    for item in items:
+    for index, item in enumerate(items):
         anonymous = kind=="svg" and "id" not in item
         if anonymous:
             check("box" in item and "before" in item,"missing_scope","Need exact before and box")
-        name = f"request-{len(records)}" if anonymous else text(item["id"],"id")
-        check(re.fullmatch(r"[\w.:-]+",name) and name not in taken,"duplicate_or_bad_id",name)
-        taken.add(name)
-        old = text(item["before"], name+".before")
-        bounds = box(item["box"],size,name)
-        check(not any(intersect(bounds,z) for z in areas+blocked),"overlap",name)
+            ref = f"label[{index}]"
+        else:
+            name = text(item["id"],"id")
+            check(re.fullmatch(r"[\w.:-]+",name) and name not in taken,"duplicate_or_bad_id",name)
+            taken.add(name)
+            ref = name
+        old = text(item["before"], ref+".before")
+        bounds = box(item["box"],size,ref)
+        check(not any(intersect(bounds,z) for z in areas+blocked),"overlap",ref)
         areas.append(bounds)
         fill = item["fill"]
         color(fill)
-        rec = {"id":name, "before":old, "box":item["box"], "fill":fill,
-               "source_index":len(records)}
+        rec = {"before":old, "box":item["box"], "fill":fill, "source_index":index}
         if anonymous:
             rec["match"] = "exact_box"
             if "request_id" in item:
                 rec["request_id"] = text(item["request_id"],"request_id")
+        else:
+            rec["id"] = name
         if kind == "png":
-            check(item.get("confirmed_text_only") is True, "unconfirmed_edit",name)
+            check(item.get("confirmed_text_only") is True, "unconfirmed_edit",ref)
             rec["background"] = item["background"]
             color(rec["background"])
         if "evidence" in item:
-            rec["evidence"] = text(item["evidence"], name+".evidence")
-        rec.update(layout(dict(item,id=name),langs,face,plan["font"],bounds))
+            rec["evidence"] = text(item["evidence"], ref+".evidence")
+        rec.update(layout(dict(item,id=ref),langs,face,plan["font"],bounds))
         records.append(rec)
     return records,areas
 
@@ -613,7 +618,8 @@ def build(args, case, folder, stage, result):
     name = case["case_id"]
     check((isinstance(name,str) and name.strip()) or type(name) is int, "case_id","Missing case_id")
     plan = load(args.plan) if args.plan else case
-    check(plan.get("case_id") == name, "case_id","Incorrect plan case_id")
+    plan_id = plan.get("case_id")
+    check(type(plan_id) is type(name) and plan_id == name, "case_id","Incorrect plan case_id")
     parent = (args.plan or args.case).resolve().parent
     source = (parent / plan["source"]).resolve()
     check(source.is_file(), "missing_source",str(source))

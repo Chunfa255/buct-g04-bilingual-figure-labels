@@ -215,6 +215,46 @@ class TestLabelProof(unittest.TestCase):
         result = self.invoke(extra=("--plan",str(plan)))
         self.assertEqual(result["sources"]["plan"]["sha256"],checksum(plan))
         self.verify_svg(["zh","en"],result)
+    def test_plan_case_id_bool_type_mismatch(self):
+        self.data["case_id"] = 1
+        plan_data = dict(self.data, case_id=True)
+        plan = self.folder/"normalized.json"
+        plan.write_text(json.dumps(plan_data))
+        result = self.invoke(2, extra=("--plan",str(plan)))
+        self.assertEqual(result["status"],"error")
+        self.assertEqual(result["error"]["code"],"case_id")
+        self.assertIs(type(result["case_id"]),int)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()),["result.json"])
+    def test_plan_case_id_zero_vs_false_type_mismatch(self):
+        self.data["case_id"] = 0
+        plan_data = dict(self.data, case_id=False)
+        plan = self.folder/"normalized.json"
+        plan.write_text(json.dumps(plan_data))
+        result = self.invoke(2, extra=("--plan",str(plan)))
+        self.assertEqual(result["status"],"error")
+        self.assertEqual(result["error"]["code"],"case_id")
+        self.assertIs(type(result["case_id"]),int)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()),["result.json"])
+    def test_plan_case_id_float_type_mismatch(self):
+        self.data["case_id"] = 1
+        plan_data = dict(self.data, case_id=1.0)
+        plan = self.folder/"normalized.json"
+        plan.write_text(json.dumps(plan_data))
+        result = self.invoke(2, extra=("--plan",str(plan)))
+        self.assertEqual(result["status"],"error")
+        self.assertEqual(result["error"]["code"],"case_id")
+        self.assertIs(type(result["case_id"]),int)
+        self.assertEqual(sorted(p.name for p in self.out.iterdir()),["result.json"])
+    def test_plan_case_id_int_match(self):
+        self.data["case_id"] = 1
+        plan = self.folder/"normalized.json"
+        plan.write_text(json.dumps(self.data))
+        self.data.pop("labels")
+        self.data.pop("language")
+        result = self.invoke(extra=("--plan",str(plan)))
+        self.assertIs(type(result["case_id"]),int)
+        self.assertEqual(result["case_id"],1)
+        self.verify_svg(["zh","en"],result)
 
 if __name__=="__main__":
     unittest.main(verbosity=2)

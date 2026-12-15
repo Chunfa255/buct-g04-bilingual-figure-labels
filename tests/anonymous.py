@@ -104,6 +104,26 @@ class AnonymousTests(unittest.TestCase):
         nodes=ET.parse(out/"figure.svg").findall(".//{*}text")
         self.assertEqual([n.get("id") for n in nodes],["left",None,None])
         self.assertEqual(["".join(n.itertext()) for n in nodes],["Left offset","Measured offset","Offset-High"])
+    def test_mixed_native_request_id_no_collision(self):
+        self.svg=DRAWING.replace('<text x="30"','<text id="request-0" x="30"')
+        self.spec["labels"].append(dict(self.target,id="request-0",box=[10,16,188,44],en="Left offset"))
+        out,_=self.run_cli()
+        nodes=ET.parse(out/"figure.svg").findall(".//{*}text")
+        self.assertEqual([n.get("id") for n in nodes],["request-0",None,None])
+        self.assertEqual(["".join(n.itertext()) for n in nodes],["Left offset","Measured offset","Offset-High"])
+        self.svg=DRAWING.replace('<text x="30"','<text id="request-1" x="30"')
+        self.spec["labels"]=[dict(self.target,id="request-1",box=[10,16,188,44],en="Left offset"),self.target]
+        out_rev,_=self.run_cli(suffix="reverse")
+        nodes_rev=ET.parse(out_rev/"figure.svg").findall(".//{*}text")
+        self.assertEqual([n.get("id") for n in nodes_rev],["request-1",None,None])
+        self.assertEqual(["".join(n.itertext()) for n in nodes_rev],["Left offset","Measured offset","Offset-High"])
+    def test_mixed_true_duplicate_request_id_rejected(self):
+        self.svg=DRAWING.replace('<text x="30"','<text id="request-0" x="30"')
+        self.spec["labels"].extend([
+            dict(self.target,id="request-0",box=[10,16,188,44],en="Left offset"),
+            dict(self.target,id="request-0",box=[10,80,188,44],en="Duplicate offset"),
+        ])
+        self.run_cli("duplicate_or_bad_id")
     def test_missing_scope(self):
         self.target.pop("box")
         self.run_cli("missing_scope")
