@@ -20,7 +20,7 @@ from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageFont
 from fontTools.ttLib import TTFont
 from lxml import etree as ET
 
-VERSION = "1.1"
+VERSION = "1.4"
 SVG = "{http://www.w3.org/2000/svg}"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 LANGUAGES = {"zh": ["zh"], "en": ["en"], "bilingual": ["zh", "en"],
@@ -88,6 +88,26 @@ def run(args, env=None):
           f"{args[0]}: {result.stderr.decode('utf-8', 'replace')[-380:]}")
     return result.stdout.decode("utf-8").strip()
 
+class MixedMetrics:
+    """Split runs by actual character coverage. Rendering is still checked after layout."""
+    def __init__(self, primary, fallback, coverage):
+        self.primary,self.fallback,self.coverage=primary,fallback,coverage
+    def runs(self,s):
+        from itertools import groupby
+        for use_primary,chars in groupby(s,key=lambda c:ord(c) in self.coverage):
+            yield self.primary if use_primary else self.fallback,"".join(chars)
+    def getlength(self,s):
+        return sum(f.getlength(t) for f,t in self.runs(s))
+    def getbbox(self,s,anchor):
+        x=0
+        boxes=[]
+        for f,t in self.runs(s):
+            l,u,r,b=f.getbbox(t,anchor=anchor)
+            boxes.append((x+l,u,x+r,b))
+            x+=f.getlength(t)
+        return (math.floor(min(m[0] for m in boxes)),min(m[1] for m in boxes),
+                math.ceil(max(m[2] for m in boxes)),max(m[3] for m in boxes))
+
 class Face:
     """Resolve the exact family and verify its Unicode cmap before typesetting."""
     def __init__(self, spec):
@@ -103,12 +123,19 @@ class Face:
             self.coverage = set(f.getBestCmap())
         self.sizes = {}
         self.meta = {"family":self.family, "index":self.index, "sha256":digest(Path(path))}
+        self.fallback=None
+        if "fallback" in spec:
+            self.fallback=Face({"family":spec["fallback"]})
+            self.meta["fallback"]=self.fallback.meta
+            self.family+=", "+self.fallback.family
     def verify(self, s):
-        missing = sorted({f"{c} U+{ord(c):04X}" for c in s if ord(c) not in self.coverage})
+        missing = sorted({f"{c} U+{ord(c):04X}" for c in s if ord(c) not in self.coverage and not (self.fallback and ord(c) in self.fallback.coverage)})
         check(not missing, "missing_glyph", f"{self.family} lacks {', '.join(missing)}")
     def font(self, size):
         if size not in self.sizes:
             self.sizes[size] = ImageFont.truetype(self.path, size, index=self.index)
+            if self.fallback:
+                self.sizes[size]=MixedMetrics(self.sizes[size],self.fallback.font(size),self.coverage)
         return self.sizes[size]
 
 # Refuse to split scientific expressions at internal spaces, e.g. (2.0 ± 0.1) ms.
@@ -233,6 +260,20 @@ def svg_source(path):
     check(math.prod(size) <= MAX_PIXELS, "image_size", "Image too large")
     return root, ids, tuple(size)
 
+def translation(node, enabled, err):
+    """Resolve only explicit 2D translations in the outermost pixel frame."""
+    tx,ty = 0.0,0.0
+    n = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)"
+    for el in [node,*node.iterancestors()]:
+        if "transform" not in el.attrib:
+            continue
+        m = re.fullmatch(r"\s*translate\(\s*("+n+r")(?:(?:\s*,\s*|\s+)("+n+r"))?\s*\)\s*",el.get("transform"))
+        check(enabled and m and el.tag in (SVG+"text", SVG+"g") and shutil.which("inkscape"),
+              err, "Only opt-in text/group translations measured by Inkscape are supported")
+        tx += float(m[1]); ty += float(m[2] or 0)
+        check(max(abs(tx),abs(ty))<=100000,"unverified_position","Translation out of range")
+    return tx,ty
+
 def target(ids, item):
     el = ids.get(item["id"])
     check(el is not None and el.tag == SVG+"text", "missing_target", item["id"])
@@ -241,14 +282,21 @@ def target(ids, item):
     old = "".join(el.itertext())
     check(old == item["before"], "source_mismatch",
           f"{item['id']}: source text {old!r} differs from the stated original")
+    shift=translation(el,item.get("allow_translation",False),"unsupported_svg")
+    if any(shift):
+        item["translation_xy"]=list(shift)
     for node in [el, *el.iterancestors()]:
-        check(not any(key in node.attrib for key in ("transform","clip-path","mask","filter"))
+        check(not any(key in node.attrib for key in ("clip-path","mask","filter"))
               and not re.search(r"(transform|clip-path|mask|filter)\s*:", node.get("style",""),re.I),
               "unsupported_svg",f"{item['id']}: transformed or masked label")
     return el
 
 def replace(el, record, family):
+    transform=el.get("transform")
+    tx,ty=record.get("translation_xy",(0,0))
     el.clear(keep_tail=True)
+    if transform is not None:
+        el.set("transform",transform)
     el.set("id",record["id"])
     el.set(XML_SPACE, "preserve")
     for k, v in {"fill":record["fill"], "font-family":family, "font-size":str(record["size"]),
@@ -256,7 +304,7 @@ def replace(el, record, family):
                  "font-weight":"normal","letter-spacing":"normal","word-spacing":"normal"}.items():
         el.set(k,v)
     for row in record["lines"]:
-        span = ET.SubElement(el, SVG+"tspan", x=str(row["x"]), y=str(row["y"]))
+        span = ET.SubElement(el, SVG+"tspan", x=str(row["x"]-tx), y=str(row["y"]-ty))
         span.set("{http://www.w3.org/XML/1998/namespace}lang",row["lang"])
         span.text = row["text"]
 
@@ -267,15 +315,20 @@ def render_env(folder):
     return dict(os.environ, INKSCAPE_PROFILE_DIR=str(folder/"inkscape"),
                 XDG_CACHE_HOME=str(folder/"cache"), LC_NUMERIC="C")
 
-def map_positions(source, nodes, records, areas, folder):
-    """A union mask alone would miss two labels exchanging positions."""
+def query_extents(source, folder):
     extents = {}
     if shutil.which("inkscape"):
         raw = run(["inkscape","--query-all",str(source)],render_env(folder))
         for row in raw.splitlines():
             fields = row.rsplit(",",4)
             if len(fields) == 5:
+                check(fields[0] not in extents, "unverified_position", "Duplicate geometry query key")
                 extents[fields[0]] = [float(value) for value in fields[1:]]
+    return extents
+
+def map_positions(source, nodes, records, areas, folder):
+    """A union mask alone would miss two labels exchanging positions."""
+    extents = query_extents(source,folder)
     for node,rec,(left,top,right,bottom) in zip(nodes,records,areas):
         key = rec["id"]
         if key in extents:
@@ -284,6 +337,7 @@ def map_positions(source, nodes, records, areas, folder):
                   "source_position",f"{key}: original glyph bounds are outside assigned box")
             rec["original_extent_xywh"] = extents[key]
         else:
+            check("translation_xy" not in rec,"unverified_position","Missing measured translation")
             # This fallback is conservative for complex spans with independent origins.
             anchor = node[0] if len(node) and not node.text else node
             try:
@@ -366,11 +420,95 @@ def inspect_ink(record, bounds, old_mask, ink_mask, blank, final):
             record["peak_contrast"] = round(peak,3)
     record["layout_checked"] = True
 
+def locate_anonymous(root, ids, records, areas, folder, original):
+    """Match full text against an explicit box. Probe IDs never enter the source or output."""
+    wanted = {r["before"] for r in records if r.get("match") == "exact_box"}
+    if not wanted:
+        return {}
+    check(shutil.which("inkscape"), "unverified_position", "Anonymous labels require Inkscape")
+    probe = copy.deepcopy(root)
+    groups = {s:[] for s in wanted}
+    occupied = set(ids) | {r["id"] for r in records}
+    for index,node in enumerate(probe.iter(SVG+"text")):
+        literal = "".join(node.itertext())
+        if literal not in groups:
+            continue
+        # Only directly positioned, horizontal text in the verified pixel frame.
+        for attr in ("x","y"):
+            check(re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:px)?",node.get(attr,"")),
+                  "unverified_position",f"text[{index}] needs a single numeric {attr}")
+        translation(node,records[0].get("allow_translation",False),"unverified_position")
+        chain = [node,*node.iterancestors(),*node.iterdescendants()]
+        for element in chain:
+            check(element.tag in (SVG+"g",SVG+"text",SVG+"tspan") or element is probe,
+                  "unverified_position",f"text[{index}]: unsupported context")
+            check(element.tag!=SVG+"tspan" or "transform" not in element.attrib,"unverified_position","Transformed tspan")
+            blocked = ("rotate","clip-path","filter","mask","dx","dy",
+                       "writing-mode","textLength","lengthAdjust")
+            check(not any(k in element.attrib for k in blocked) and
+                  not re.search(r"(?:^|;)\s*(?:transform|rotate|filter|clip-path|mask|writing-mode|x|y|dx|dy)\s*:",
+                                element.get("style",""),re.I),
+                  "unverified_position",f"text[{index}]: nontrivial coordinates")
+            if element.tag == SVG+"tspan":
+                check(not {"x","y"}.intersection(element.attrib),
+                      "unverified_position",f"text[{index}]: independently positioned span")
+        original_id = node.get("id")
+        if original_id is None:
+            key = f"lp-tmp-{index}"
+            while key in occupied:
+                key += "-x"
+            node.set("id",key)
+            occupied.add(key)
+        else:
+            key = original_id
+        groups[literal].append((index,key,original_id))
+    for literal,candidates in groups.items():
+        check(candidates,"no_exact_text",f"No exact text node for {literal!r}")
+    path = folder/"probe.svg"
+    save_svg(probe,path)
+    measured = query_extents(path,folder)
+    picked = {}
+    for rec,bounds in zip(records,areas):
+        if rec.get("match") != "exact_box":
+            continue
+        matches = []
+        candidates = groups[rec["before"]]
+        for index,key,old_id in candidates:
+            geom = measured.get(key)
+            check(geom and all(math.isfinite(v) for v in geom) and geom[2]>0 and geom[3]>0,
+                  "unverified_position",f"text[{index}] has no measurable extent")
+            x,y,w,h = geom
+            if not intersect((x,y,x+w,y+h),bounds):
+                continue
+            check(bounds[0]<=x and x+w<=bounds[2] and bounds[1]<=y and y+h<=bounds[3],
+                  "partial_target",f"text[{index}] crosses the authorized boundary")
+            matches.append((index,key,old_id,geom))
+        check(matches,"outside_target",f"{rec['id']}: no exact match inside authorized box")
+        check(len(matches)==1,"ambiguous_target",f"{rec['id']}: {len(matches)} exact matches in box")
+        index,key,old_id,geom = matches[0]
+        check(old_id is None,"id_required",f"text[{index}] has an ID, use the strict interface")
+        check(index not in picked,"ambiguous_target","A node cannot be allocated twice")
+        picked[index] = rec
+        rec.update({"id":key,"svg_text_index":index,"exact_candidates":len(candidates),
+                    "matches_in_box":1,"original_extent_xywh":geom})
+    temporary,_ = render(path,folder/"probe.png",original.size,folder)
+    check(not diff(original,temporary).getbbox(),"probe_changed","Temporary IDs altered rendering")
+    return picked
+
 def vector(source, svg_data, records, areas, face, folder, out):
     root,ids,size = svg_data
-    nodes = [target(ids,rec) for rec in records]
-    map_positions(source,nodes,records,areas,folder)
+    strict = [(target(ids,r),r,b) for r,b in zip(records,areas) if "match" not in r]
+    if strict:
+        strict_nodes,strict_records,strict_areas = zip(*strict)
+        map_positions(source,strict_nodes,strict_records,strict_areas,folder)
     original,engine = render(source,folder/"original.png",size,folder)
+    selected = locate_anonymous(root,ids,records,areas,folder,original)
+    for index,node in enumerate(root.iter(SVG+"text")):
+        if index in selected:
+            key = selected[index]["id"]
+            node.set("id",key)
+            ids[key] = node
+    nodes = [target(ids,rec) for rec in records]
     clean = copy.deepcopy(root)
     for rec in records:
         node = clean.find(".//"+SVG+"text[@id='"+rec["id"]+"']")
@@ -379,10 +517,17 @@ def vector(source, svg_data, records, areas, face, folder, out):
     blank,_ = render(folder/"clean.svg",folder/"clean.png",size,folder)
     for el,rec in zip(nodes,records):
         replace(el,rec,face.family)
+        if "match" in rec:
+            del el.attrib["id"]
     save_svg(root,out/"figure.svg")
     checked,after,_ = svg_source(out/"figure.svg")
+    saved_text = list(checked.iter(SVG+"text"))
     for rec in records:
-        el = after[rec["id"]]
+        if "match" in rec:
+            el = saved_text[rec["svg_text_index"]]
+            check("id" not in el.attrib,"readback_mismatch","Leaked temporary identifier")
+        else:
+            el = after[rec["id"]]
         check([s.text for s in el] == [row["text"] for row in rec["lines"]],
               "readback_mismatch",rec["id"])
         el.getparent().remove(el)
@@ -427,7 +572,10 @@ def prepare(plan, size, face, kind):
     items = plan["labels"]
     check(isinstance(items,list) and 1 <= len(items) <= 100,"invalid_input","Provide 1..100 labels")
     for item in items:
-        name = text(item["id"],"id")
+        anonymous = kind=="svg" and "id" not in item
+        if anonymous:
+            check("box" in item and "before" in item,"missing_scope","Need exact before and box")
+        name = f"request-{len(records)}" if anonymous else text(item["id"],"id")
         check(re.fullmatch(r"[\w.:-]+",name) and name not in taken,"duplicate_or_bad_id",name)
         taken.add(name)
         old = text(item["before"], name+".before")
@@ -438,13 +586,17 @@ def prepare(plan, size, face, kind):
         color(fill)
         rec = {"id":name, "before":old, "box":item["box"], "fill":fill,
                "source_index":len(records)}
+        if anonymous:
+            rec["match"] = "exact_box"
+            if "request_id" in item:
+                rec["request_id"] = text(item["request_id"],"request_id")
         if kind == "png":
             check(item.get("confirmed_text_only") is True, "unconfirmed_edit",name)
             rec["background"] = item["background"]
             color(rec["background"])
         if "evidence" in item:
             rec["evidence"] = text(item["evidence"], name+".evidence")
-        rec.update(layout(item,langs,face,plan["font"],bounds))
+        rec.update(layout(dict(item,id=name),langs,face,plan["font"],bounds))
         records.append(rec)
     return records,areas
 
@@ -482,8 +634,25 @@ def build(args, case, folder, stage, result):
     else:
         with Image.open(source) as im:
             size = im.size
+    if args.anonymous_svg:
+        check(kind=="svg" and not any("id" in el.attrib for el in data[0].iter(SVG+"text")),
+              "id_required","--anonymous-svg requires all SVG text nodes to lack IDs")
+        plan = copy.deepcopy(plan)
+        seen = set()
+        for item in plan["labels"]:
+            if "id" in item:
+                key = text(item.pop("id"),"id")
+                check(key not in seen and key not in data[1] and re.fullmatch(r"[\w.:-]+",key),
+                      "duplicate_or_bad_id",key)
+                seen.add(key)
+                item["request_id"] = key
+    check(kind=="svg" or "fallback" not in plan["font"],"unsupported_font","Explicit fallback requires SVG")
     face = Face(plan["font"])
     records,areas = prepare(plan,size,face,kind)
+    if args.translated_svg:
+        check(kind=="svg","unsupported_source","--translated-svg is for SVG only")
+        for rec in records:
+            rec["allow_translation"]=True
     if kind=="svg":
         original,blank,final,engine = vector(source,data,records,areas,face,folder,stage)
     else:
@@ -498,6 +667,7 @@ def build(args, case, folder, stage, result):
         if rec.get("peak_contrast",0) < 3:
             warnings.append(f"{rec['id']}: low or unmeasurable contrast. Inspect against intended background.")
     result["uncertainty"].extend(warnings)
+    check(digest(source)==result["sources"]["original"]["sha256"],"source_hash","Source changed during rendering")
     write_json(stage/"labels.json",records)
     result.update({"status":"partial" if warnings else "ok","language":plan["language"],"canvas_px":list(size),
                    "artifacts":{p.name:digest(p) for p in sorted(stage.iterdir())},
@@ -518,6 +688,9 @@ def main():
     p.add_argument("out",type=Path)
     p.add_argument("--plan",type=Path,help="Explicit normalized plan prepared from actual case inputs")
     p.add_argument("--task",type=Path,help="Override task.md next to case")
+    p.add_argument("--translated-svg",action="store_true",help="Opt in to measured translate(x,y) on text/groups; requires Inkscape")
+    p.add_argument("--anonymous-svg",action="store_true",
+                   help="Only for SVG with no text IDs: treat supplied IDs as request keys")
     args = p.parse_args()
     args.out = args.out.resolve()
     args.out.mkdir(parents=True,exist_ok=True)

@@ -26,9 +26,25 @@ fc-match -f '%{family}\n' 'Noto Sans CJK SC'
 | labels | 1 到 100 个目标。只需给要求语种的文本 |
 | output_contract | 简单必填键列表或含 required 数组的对象。仅检查顶层名称，复杂契约需 Agent 逐项完成 |
 
-每个目标含唯一 id、原文 before、目标 box、文字前景 fill（#RRGGBB）、所需 zh 和/或 en。每个字符串限 512 个可打印字符，禁止内嵌换行。可选 evidence 记录来源，align 可选 left / center / right，padding 为 2 到 100 的整数像素，默认 6。可逐项提供已批准的 min_size、max_size。PNG 还须指明 background（#RRGGBB）及 confirmed_text_only 为 true。该确认必须来自实际核查。
+每个目标含原文 before、目标 box、文字前景 fill（#RRGGBB）、所需 zh 和/或 en。每个字符串限 512 个可打印字符，禁止内嵌换行。可选 evidence 记录来源，align 可选 left / center / right，padding 为 2 到 100 的整数像素，默认 6。可逐项提供已批准的 min_size、max_size。PNG 还须指明唯一 id、background（#RRGGBB）及 confirmed_text_only 为 true。该确认必须来自实际核查。
 
-SVG 用原图 text 元素 id，before 是该元素及其 tspan 的完整文字。原图缺少 ID 时，在工作副本中仅给已确认目标添加唯一 ID，将原始文件哈希及对象位置写入 evidence。用原图与副本的渲染比对确认未引入其他变化。画布宽高为整数像素，viewBox 缺省或与像素一致。支持静态基本图元与分组，目标避免变换、遮罩和外部样式。拒绝外部资源、嵌图、动态内容和非白名单元素。SVG 最大 8 MB。PNG 仅单帧 RGB / RGBA，编辑区需不透明。两类图均至多 1600 万像素。
+### SVG 定位
+
+before 必须是单个 text 元素及其 tspan 的完整文字，包括空格。不会按前缀、子串、大小写变化或相似字符匹配。
+
+1. 提供 id 时严格按原图现有 ID 查找，再核对原文及位置。写错不回退。可将有 ID 与无 ID 的不同目标放在同一计划中，授权框不得重叠。
+2. 对无 ID 的 text 省略 id，给出精确 before 和明确授权的 box。[双面板示例](../examples/anonymous/case.json)只修改第二个同名标签。程序在临时副本中按文档顺序生成不碰撞的确定性标记，用 Inkscape 查询文字边界，并验证加标记前后整图像素相同。授权框内必须恰有一个完整候选，不得有跨边界的同文候选。不在授权范围内的同名文字保持原样。
+3. 若原图所有 text 都没有 ID，而旧计划仍带有用于记录请求的 id，核对后可显式使用 `python3 scripts/labelproof.py CASE.json OUT --anonymous-svg`。此时原计划编号记为 request_id。任一 text 已有 ID 时禁止该模式。
+
+无 ID 定位要求可度量的水平 text，具有单值数值 x、y（可带 px）。默认拒绝变换、遮罩、独立定位的子段、不可测量的同文节点。该分支要求 Inkscape，无法核验时不使用锚点估计。原图保持原样，临时标记不会写入最终 SVG。labels.json 中 id 是测量时的临时标记，match 为 exact_box，svg_text_index 是 text 元素从零开始的文档序号，exact_candidates 是全图同文数，matches_in_box 为完整命中数，original_extent_xywh 为原字形的实测像素边界。回读成品应使用序号和原始证据，不应按临时标记查找。
+
+- ambiguous_target 表示框内有多个完整候选。partial_target 表示文字跨框，outside_target 表示同文均在框外。
+- no_exact_text 表示没有完全匹配的原文。unverified_position 表示坐标或字形边界不可验证，missing_scope 表示缺少原文或授权框。
+- id_required 要求回到原图真实 ID。probe_changed 表示临时标记影响了外观。以上情况都返回 2，拒绝发布图稿。
+
+### 画布与资源
+
+画布宽高为整数像素，viewBox 缺省或与像素一致。支持静态基本图元与分组，目标避免变换、遮罩和外部样式。拒绝外部资源、嵌图、动态内容和非白名单元素。SVG 最大 8 MB。PNG 仅单帧 RGB / RGBA，编辑区需不透明。两类图均至多 1600 万像素。
 
 ## 结果与核对
 
@@ -46,3 +62,7 @@ SVG 用原图 text 元素 id，before 是该元素及其 tspan 的完整文字�
 排版按字体度量尝试字号，优先少换行，同样行数下减少行宽差异。数字和常见单位表达式尽量整体保留。分行的边界空格留在上一行，拼回时不插入分隔符。每项最多 12 行。实际渲染复核文字区有墨迹、各行之间有空隙、边缘无裁切；峰值对比度低于 3 或背景无法测量时标为部分完成。阈值属于工具提示，不能替代人工阅读。透明背景需在目标底色上复看。
 
 常见问题包括 source_mismatch（旧文字不符）、source_position（位置不符）、overlap（框重叠）、busy_background（混入图形）、no_fit（最小字号仍排不下）、missing_glyph（缺字）、outside_changes（外部像素变化）和 unconfirmed_edit（PNG 未确认）。校对原始证据后再改计划。已有同名目标时保留旧文件并返回 2。无法启动 Python 或依赖或无法写目录时需由调用方另行记录错误。
+
+可选 --translated-svg 仅允许 text 或祖先 g 的 translate(x[,y])，每层最多一次；不可用其他变换。要求 Inkscape。translation_xy 为非零累计平移，lines 仍然记画布坐标；SVG 的 tspan 在局部坐标系中定位。
+
+SVG 限定：font.fallback 可显式指定获授权的第二字体族，仅补足主字体没有的字形。两个字族须已安装、合并覆盖目标文字。使用渲染器的 SVG 字体列表，实际字体选择和字距可能因平台而异，需查看最终图。禁止用近似字符代替缺字。

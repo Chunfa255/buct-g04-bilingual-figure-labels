@@ -1,0 +1,11 @@
+{
+  "case_id": "synthetic-two-clocks",
+  "source": "source.svg",
+  "language": "bilingual",
+  "font": {"family": "Noto Sans CJK SC", "min_size": 14, "max_size": 19},
+  "protected": [[0, 0, 660, 120], [0, 120, 330, 124]],
+  "labels": [
+    {"before": "Time", "box": [354, 130, 272, 78], "zh": "参考时间", "en": "Reference time", "fill": "#075854"}
+  ],
+  "output_contract": {"required": ["case_id","status","artifacts","label_checks","sources"]}
+}

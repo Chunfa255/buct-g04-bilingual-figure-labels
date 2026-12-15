@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="660" height="244" viewBox="0 0 660 244">
+  <rect width="660" height="244" fill="#eff4f6"/>
+  <rect x="24" y="22" width="292" height="200" rx="16" fill="#ffffff"/>
+  <rect x="344" y="22" width="292" height="200" rx="16" fill="#ffffff"/>
+  <path d="M54 110H286M374 110H606" fill="none" stroke="#aec2cd" stroke-width="2"/>
+  <g fill="none" stroke-width="4" stroke-linejoin="round">
+    <path d="M60 110h45V65h48v45h47V65h46v45h36" stroke="#316794"/>
+    <path d="M380 110h32V65h64v45h32V65h64v45h30" stroke="#08766a"/>
+  </g>
+  <g font-family="Noto Sans CJK SC" text-anchor="middle" font-size="19" fill="#193952">
+    <text x="170" y="174">Time</text>
+    <text x="490" y="174">Time</text>
+  </g>
+</svg>
