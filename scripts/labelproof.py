@@ -20,7 +20,7 @@ from PIL import Image, ImageChops, ImageColor, ImageDraw, ImageFont
 from fontTools.ttLib import TTFont
 from lxml import etree as ET
 
-VERSION = "1.4"
+VERSION = "1.6-rc2"
 SVG = "{http://www.w3.org/2000/svg}"
 XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 LANGUAGES = {"zh": ["zh"], "en": ["en"], "bilingual": ["zh", "en"],
@@ -98,13 +98,17 @@ class MixedMetrics:
             yield self.primary if use_primary else self.fallback,"".join(chars)
     def getlength(self,s):
         return sum(f.getlength(t) for f,t in self.runs(s))
+    def positioned(self, s):
+        # Round the cumulative advance once per origin, never each run width.
+        advance = 0.0
+        for font, part in self.runs(s):
+            yield round(advance), font, part
+            advance += font.getlength(part)
     def getbbox(self,s,anchor):
-        x=0
         boxes=[]
-        for f,t in self.runs(s):
+        for x,f,t in self.positioned(s):
             l,u,r,b=f.getbbox(t,anchor=anchor)
             boxes.append((x+l,u,x+r,b))
-            x+=f.getlength(t)
         return (math.floor(min(m[0] for m in boxes)),min(m[1] for m in boxes),
                 math.ceil(max(m[2] for m in boxes)),max(m[3] for m in boxes))
 
@@ -141,9 +145,23 @@ class Face:
 # Refuse to split scientific expressions at internal spaces, e.g. (2.0 ± 0.1) ms.
 CJK = re.compile(r"[\u3400-\u9fff\uf900-\ufaff]")
 NUM = r"[+−-]?(?:\d+(?:\.\d+)?|\.\d+)(?:[eE][+−-]?\d+)?"
+# Only recognized units bind across spaces. A free English noun after
+# a number is a valid line start, e.g. "pH = 7.4 buffer".
+UNIT = (
+    r"(?:%|‰|°[CF]?|℃|Å|mmHg|rpm|ppm|ppb|a\.u\.|min|hr|h|day|days|"
+    r"(?:da|[qryzafpnumµμcdhkMGTPEZYRQ])?"
+    r"(?:mol|kat|rad|sr|Hz|Pa|Wb|Bq|Gy|Sv|eV|Da|bar|cal|atm|"
+    r"[mgslLAKVWJNCFTSHMΩ]))"
+    r"(?:[⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+|\^?[+−-]?\d+)?"
+)
 EXPRESSION = re.compile(
-    rf"(?:[\wΔφ]+ *[=≈<>≤≥] *)?[（(]?{NUM}(?: *± *{NUM})?[）)]?"
-    r"(?: *(?:%|°[CF]?|[A-Za-zµμΩÅ℃]+(?:[./·⁻¹²³⁰⁴⁵⁶⁷⁸⁹⁺^−0-9A-Za-zμµΩ]*)?))?"
+    # Avoid starting in an identifier such as p53 or IL-6. Keep the final
+    # Han character with a comparison, without locking its entire prefix.
+    r"(?<![A-Za-z0-9_])(?<![A-Za-z][+−-])"
+    rf"(?:(?:[A-Za-zΑ-Ωα-ω_][A-Za-zΑ-Ωα-ω_0-9]*|{CJK.pattern})? *[=≈<>≤≥] *)?"
+    rf"[（(]?{NUM}(?: *± *{NUM})?[）)]?"
+    r"(?: *× *10(?:[⁺⁻]?[⁰¹²³⁴⁵⁶⁷⁸⁹]+|\^[+−-]?\d+))?"
+    rf"(?: *{UNIT}(?:[./·]{UNIT})*(?![A-Za-zµμΩÅ]))?"
 )
 
 def breaks(s):
@@ -163,7 +181,7 @@ def breaks(s):
 
 def wrap(s, font, available, max_lines):
     """Minimize raggedness among solutions with the fewest lines, retaining boundary spaces."""
-    if font.getlength(s) <= available:
+    if font.getlength(s.rstrip(" ")) <= available:
         return [s] if max_lines >= 1 else None
     points = breaks(s)
     measure = lru_cache(maxsize=4096)(font.getlength)
@@ -175,10 +193,15 @@ def wrap(s, font, available, max_lines):
                 if end <= start:
                     continue
                 span = s[start:end]
-                width = measure(span)
+                if not span.strip():
+                    continue
+                width = measure(span.rstrip(" "))
                 if width > available:
                     break
                 score = cost + (available-width)**2
+                # Prefer nearby spaces over splitting adjacent Han characters.
+                if end<len(s) and CJK.match(s[end-1]) and CJK.match(s[end]):
+                    score += measure(s[end-1:end+1])**2
                 if end not in nxt or score < nxt[end][0]:
                     nxt[end] = score, lines + [span]
         if len(s) in nxt:
@@ -210,7 +233,7 @@ def layout(label, langs, face, spec, bounds):
             lines.extend((tag, piece) for piece in pieces)
         else:
             step = math.ceil(1.32*size)
-            metrics = [font.getbbox(piece, anchor="ls") for _, piece in lines]
+            metrics = [font.getbbox(piece.rstrip(" "), anchor="ls") for _, piece in lines]
             low = min(i*step+m[1] for i,m in enumerate(metrics))
             high = max(i*step+m[3] for i,m in enumerate(metrics))
             if high-low > height or any(m[2]-m[0] > width for m in metrics):
@@ -537,12 +560,39 @@ def vector(source, svg_data, records, areas, face, folder, out):
     final,_ = render(out/"figure.svg",out/"figure.png",size,folder)
     return original,blank,final,engine
 
-def raster(source, records, areas, face, folder, out):
+def png_reference(parent, spec, size, mask=False):
+    check(isinstance(spec,dict) and set(spec)=={"path","sha256"} and isinstance(spec["path"],str),
+          "missing_raster_evidence","Expected independent PNG evidence with path and sha256")
+    path = (parent/spec["path"]).resolve()
+    check(path.is_file() and re.fullmatch(r"[0-9a-f]{64}",str(spec["sha256"])) and
+          digest(path)==spec["sha256"], "raster_evidence_hash","PNG evidence missing or hash mismatch")
+    with Image.open(path) as im:
+        check(im.format=="PNG" and im.size==size and im.n_frames==1 and
+              im.mode in ({"1","L"} if mask else {"RGB","RGBA"}),
+              "invalid_raster_evidence","Evidence must be lossless, aligned, and PNG")
+        image = im.convert("L") if mask else im.copy()
+    if mask:
+        check(not any(image.histogram()[1:255]),"invalid_raster_evidence","Mask must be binary")
+    return image
+
+def raster(source, records, areas, face, parent, out, plan):
+    scoped = "raster_evidence" in plan
     with Image.open(source) as im:
         check(im.format=="PNG" and im.mode in {"RGB","RGBA"} and im.n_frames==1 and
               math.prod(im.size) <= MAX_PIXELS,"unsupported_png","Require single RGB/RGBA PNG")
         original = im.copy()
     blank = original.copy()
+    if scoped:
+        evidence = plan["raster_evidence"]
+        check(isinstance(evidence,dict) and set(evidence)=={"clean_plate","old_glyph_mask"},
+              "missing_raster_evidence","Need trusted plate and independent old glyph mask")
+        plate = png_reference(parent,evidence["clean_plate"],original.size)
+        mask = png_reference(parent,evidence["old_glyph_mask"],original.size,mask=True)
+        check(mask.tobytes()==diff(original,plate).tobytes(), "raster_mask_mismatch",
+              "Changed pixels must exactly match the independently provided mask")
+        check(not outside_pixels(mask,[tuple(r["erase_bounds_xyxy"]) for r in records]),
+              "outside_erase","Mask exceeds authorized erase boxes")
+        blank.paste(plate.convert(original.mode),(0,0),mask)
     for rec,area in zip(records,areas):
         bg = color(rec["background"])
         region = original.crop(area)
@@ -553,14 +603,31 @@ def raster(source, records, areas, face, folder, out):
             strip = region.crop(edge).convert("RGB")
             check(solid(strip) and strip.getpixel((0,0))==bg,
                   "unsafe_background", f"{rec['id']}: check the edges and background")
-        blank.paste(bg if original.mode=="RGB" else (*bg,255),area)
+        if scoped:
+            clean = plate.crop(area).convert("RGBA")
+            check(solid(clean) and clean.getpixel((0,0))==(*bg,255),
+                  "unsafe_background",f"{rec['id']}: nonuniform plate in draw box")
+            rec["erased_pixel_count"] = mask.crop(tuple(rec["erase_bounds_xyxy"])).histogram()[255]
+        else:
+            blank.paste(bg if original.mode=="RGB" else (*bg,255),area)
         rec["text_check"] = "provided_source_and_draw_commands_only"
     final = blank.copy()
     draw = ImageDraw.Draw(final)
     for rec in records:
+        font = face.font(rec["size"])
         for line in rec["lines"]:
-            draw.text((line["x"],line["y"]),line["text"],font=face.font(rec["size"]),
-                      fill=rec["fill"],anchor="ls")
+            if isinstance(font, MixedMetrics):
+                line["font_runs"] = []
+                for dx, run_font, part in font.positioned(line["text"]):
+                    check(not ud.combining(part[0]), "unsupported_cluster",
+                          "A combining mark needs its base in the same font")
+                    role = "primary" if run_font is font.primary else "fallback"
+                    line["font_runs"].append({"font":role, "text":part, "dx":dx})
+                    draw.text((line["x"]+dx,line["y"]),part,font=run_font,
+                              fill=rec["fill"],anchor="ls")
+            else:
+                draw.text((line["x"],line["y"]),line["text"],font=font,
+                          fill=rec["fill"],anchor="ls")
     final.save(out/"figure.png",icc_profile=original.info.get("icc_profile"))
     with Image.open(out/"figure.png") as im:
         return original,blank,im.copy(),"Pillow"
@@ -599,20 +666,129 @@ def prepare(plan, size, face, kind):
             check(item.get("confirmed_text_only") is True, "unconfirmed_edit",ref)
             rec["background"] = item["background"]
             color(rec["background"])
+            if "erase_box" in item or "raster_evidence" in plan:
+                check("erase_box" in item and "raster_evidence" in plan,
+                      "missing_raster_evidence","Provide erase_box and raster_evidence together")
+                erase = box(item["erase_box"],size,ref+".erase_box")
+                check(bounds[0]<=erase[0]<erase[2]<=bounds[2] and bounds[1]<=erase[1]<erase[3]<=bounds[3],
+                      "outside_erase",ref)
+                rec["erase_bounds_xyxy"] = list(erase)
         if "evidence" in item:
             rec["evidence"] = text(item["evidence"], ref+".evidence")
         rec.update(layout(dict(item,id=ref),langs,face,plan["font"],bounds))
         records.append(rec)
     return records,areas
 
-def contract_requirements(contract):
-    if isinstance(contract,list) and all(isinstance(x,str) for x in contract):
-        return set(contract), True
-    if isinstance(contract,dict) and "required" in contract:
-        fields = contract["required"]
-        if isinstance(fields,list) and all(isinstance(x,str) for x in fields):
-            return set(fields), set(contract) <= {"required","type"} and contract.get("type","object")=="object"
-    return set(),False
+def within(inner, outer):
+    return (outer[0] <= inner[0] and outer[1] <= inner[1] and
+            inner[2] <= outer[2] and inner[3] <= outer[3])
+
+def bind_case_scope(case, plan, size, source, case_dir):
+    """A plan can narrow native pixel permissions, never expand them."""
+    if "source_sha256" in case:
+        check(digest(source)==case["source_sha256"], "source_hash",
+              "Source differs from the original case hash")
+    items = case.get("labels")
+    native = (isinstance(items,list) and bool(items) and
+              all(isinstance(r,dict) and isinstance(r.get("box"),list) and
+                  len(r["box"])==4 and "before" in r for r in items))
+    protected = case.get("protected", [])
+    if native or (isinstance(protected,list) and all(isinstance(b,list) and len(b)==4
+                     and all(type(n) is int for n in b) for b in protected)):
+        check(isinstance(protected,list) and isinstance(plan.get("protected",[]),list),
+              "bad_box","Expected a list of protected areas")
+        # prepare() validates every inherited rectangle, including malformed ones.
+        plan["protected"] = protected + plan.get("protected", [])
+    if not native:
+        return
+    if isinstance(case.get("source"),str):
+        original_path = (case_dir / case["source"]).resolve()
+        check(source == original_path or (original_path.is_file() and
+              original_path.stat().st_size==source.stat().st_size and
+              digest(original_path)==digest(source)), "plan_conflict",
+              "Mapped source differs from original case")
+    # Check spatial permissions even for multiple versions or anonymous SVGs.
+    bounds = [box(r["box"],size,"case.box") for r in items]
+    lang = case.get("language")
+    single = (isinstance(lang,str) and lang in LANGUAGES and
+              not any(k in case for k in ("versions","languages","variants","outputs"))
+              and all(set(LANGUAGES[lang]) <= r.keys() for r in items))
+    if single:
+        check(LANGUAGES.get(plan.get("language")) == LANGUAGES[lang],
+              "plan_conflict","Language or order differs from original case")
+        check(len(plan["labels"])==len(items),"plan_conflict","Target count differs")
+    if "raster_evidence" in case:
+        for key in ("old_glyph_mask","clean_plate"):
+            ref = case["raster_evidence"][key]
+            check(plan.get("raster_evidence",{}).get(key,{}).get("sha256")==ref["sha256"],
+                  "plan_conflict", f"{key} hash differs from original case")
+    used = set()
+    for row in plan["labels"]:
+        b = box(row["box"],size,"plan.box")
+        hits = [i for i,r in enumerate(items) if within(b,bounds[i]) and
+                ("id" not in r or r["id"]==row.get("id")) and r["before"]==row.get("before")]
+        check(len(hits)==1 and hits[0] not in used,"plan_conflict",
+              "Each target must match one original ID/text and stay inside its authorized box")
+        used.add(hits[0])
+        original = items[hits[0]]
+        if "erase_box" in original:
+            check(row.get("erase_box")==original["erase_box"],"plan_conflict",
+                  "Erase permission differs from original case")
+        if original.get("confirmed_text_only") is False:
+            check(row.get("confirmed_text_only") is not True,"plan_conflict",
+                  "Original case did not confirm a text-only area")
+        if single:
+            for field in LANGUAGES[lang]:
+                check(row.get(field)==original[field], "plan_conflict",
+                      f"Original label {hits[0]} differs in {field}")
+
+def check_contract(contract, result):
+    """Validate only explicit JSON types, required names, properties and array items.
+    Never resolve a reference or read paths supplied by a schema.
+    """
+    if isinstance(contract,list):
+        contract = {"required":contract}
+    missing, issues = [], []
+    absent = object()
+    def visit(spec, value, path):
+        if not isinstance(spec,dict) or set(spec)-{"type","required","properties","items"}:
+            issues.append(f"{path}: unsupported schema")
+            return
+        kind = spec.get("type")
+        req, props = spec.get("required",[]), spec.get("properties",{})
+        if (not isinstance(req,list) or not all(isinstance(k,str) for k in req)
+                or len(set(req))!=len(req) or not isinstance(props,dict)):
+            issues.append(f"{path}: invalid schema")
+            return
+        if "type" in spec:
+            types = {"object":dict, "array":list, "string":str, "boolean":bool,
+                     "integer":int, "number":(int,float), "null":type(None)}
+            if not isinstance(kind,str) or kind not in types:
+                issues.append(f"{path}: unsupported type")
+                return
+            if value is not absent and (not isinstance(value,types[kind]) or
+                    (kind in ("integer","number") and type(value) is bool)):
+                issues.append(f"{path}: type mismatch")
+                return
+        if isinstance(value,dict):
+            for key in req:
+                if key not in value:
+                    missing.append(key if path=="$" else f"{path}.{key}")
+        for key,sub in props.items():
+            child = value.get(key,absent) if isinstance(value,dict) else absent
+            visit(sub,child,f"{path}.{key}")
+        if "items" in spec:
+            if isinstance(value,list) and value:
+                for idx,item in enumerate(value):
+                    visit(spec["items"],item,f"{path}[{idx}]")
+            else:
+                visit(spec["items"],absent,f"{path}[]")
+    if not isinstance(contract,dict) or not ({"required","properties"} & contract.keys()):
+        issues.append("Unrecognized output contract")
+    else:
+        visit(contract,result,"$")
+    return {"scope":"required, type, properties, items", "missing":sorted(missing),
+            "issues":issues}
 
 def build(args, case, folder, stage, result):
     name = case["case_id"]
@@ -640,6 +816,8 @@ def build(args, case, folder, stage, result):
     else:
         with Image.open(source) as im:
             size = im.size
+    if args.plan:
+        bind_case_scope(case,plan,size,source,args.case.resolve().parent)
     if args.anonymous_svg:
         check(kind=="svg" and not any("id" in el.attrib for el in data[0].iter(SVG+"text")),
               "id_required","--anonymous-svg requires all SVG text nodes to lack IDs")
@@ -652,7 +830,6 @@ def build(args, case, folder, stage, result):
                       "duplicate_or_bad_id",key)
                 seen.add(key)
                 item["request_id"] = key
-    check(kind=="svg" or "fallback" not in plan["font"],"unsupported_font","Explicit fallback requires SVG")
     face = Face(plan["font"])
     records,areas = prepare(plan,size,face,kind)
     if args.translated_svg:
@@ -662,7 +839,9 @@ def build(args, case, folder, stage, result):
     if kind=="svg":
         original,blank,final,engine = vector(source,data,records,areas,face,folder,stage)
     else:
-        original,blank,final,engine = raster(source,records,areas,face,folder,stage)
+        original,blank,final,engine = raster(source,records,areas,face,parent,stage,plan)
+        if "raster_evidence" in plan:
+            result["sources"]["raster_evidence"] = plan["raster_evidence"]
         result["uncertainty"].append("PNG original text and empty backgrounds depend on supplied review; no OCR.")
     old_mask, ink_mask = diff(original,blank), diff(final,blank)
     counts = [outside_pixels(mask,areas) for mask in (old_mask,ink_mask,diff(original,final))]
@@ -680,12 +859,11 @@ def build(args, case, folder, stage, result):
                    "label_checks":records,"renderer":engine,"font":face.meta,
                    "checks":{"outside_changed_pixels":counts[-1],"old_ink_outside":counts[0],
                              "new_ink_outside":counts[1],"non_target_svg":True if kind=="svg" else None}})
-    required, understood = contract_requirements(case.get("output_contract"))
-    missing = sorted(required-set(result))
-    result["contract_check"] = {"scope":"top-level required names only","missing":missing}
-    if missing or not understood:
+    report = check_contract(case.get("output_contract"),result)
+    result["contract_check"] = report
+    if report["missing"] or report["issues"]:
         result["status"] = "partial"
-        result["uncertainty"].append(f"Review original output_contract manually. Missing top-level fields: {missing}")
+        result["uncertainty"].append("Review missing fields and schema issues in contract_check.")
     return 0 if result["status"] == "ok" else 3
 
 def main():

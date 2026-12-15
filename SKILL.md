@@ -12,7 +12,7 @@ description: 依据指定标签和中英对照表，更正科研图中的文字�
 3. 本工具处理明确授权的标签框。框必须覆盖旧字，留出边距，不能跨箭头、刻度、图例符号、邻近标签或关系线。可编辑 SVG 首选直接替换文字。PNG 需检查完整标签区，边缘纯色不足以证明内部没有图形。除已确认纯色文字区外，禁止矩形擦除。复杂底图按下文的模型步骤另行处理。
 4. 将案例映射为 [本地输入约定](references/format.md)，保留原始 `case_id`。未知字段由实际案例决定，不要套用示例字段。表格来源写到每项的 `evidence`，例如文件、行、列或对象编号。只准备要求的语言版本。
 
-## v1.4 · 先确认定位方式
+## 先确认定位方式
 
 - 原图文字有 ID，就给出原 ID。无匹配或原文冲突时停止，不得退回全图检索。
 - 原图目标没有 ID，就省略该项的 `id`，用逐字一致的 `before` 和单独授权的 `box` 定位。每个目标单列一项，不能只因文字相同就扩大授权。需要 Inkscape 实测字形边界。仅框内唯一完整匹配可编辑。不要预先改写原图。
@@ -21,7 +21,11 @@ description: 依据指定标签和中英对照表，更正科研图中的文字�
 
 ### 科学字形与备用字体
 
-若本地 SVG 字体缺少 ₂、₃、⁻ 等字符，先查案例是否允许等效备用字体。允许时在映射计划的 font 中显式增加 "fallback": "DejaVu Sans"（或另一实际可用且许可的字族）；原文字、字号范围及原图不得变动。未允许时拒绝替换。两种字体会分别校验、记录哈希并按覆盖情况分段计量。检查每行、最终图和原文，确认浏览器能找到这两个字体；若平台允许，随结果提供已核验的 PNG 以固定显示效果。PNG 输入不支持备用字体。
+若 SVG 或 PNG 所用主字体缺少 ₂、₃、⁻ 等字符，先查案例是否允许等效备用字体。允许时在映射计划的 font 中显式增加 "fallback": "DejaVu Sans"（或另一实际可用且许可的字族）；原文字、字号范围及原图不得变动。未允许时拒绝替换。两种字体会分别校验、记录哈希并按覆盖情况分段计量。检查每行、最终图和原文，确认浏览器能找到这两个字体；若平台允许，随结果提供已核验的 PNG 以固定显示效果。PNG 会按主字体和备用字体分段绘制。复核每行的 font_runs、字号和成品，上下标应显示清楚。仅凭绘制记录不能确认图中每个字形正确。
+
+### PNG 擦除范围
+
+仅在核实整框都是纯色背景和旧文字后，才可声明 confirmed_text_only。若已有可信无字底图和独立旧字遮罩，按[输入约定](references/format.md)提供 raster_evidence，每项给出原框内更小或相同的 erase_box。先核对来源，再核对边界和保护区。不得把编辑模型的输出差分当作授权遮罩。证据冲突、短线穿框或非纯色底时停止这一分支，不得删除证据重试。沿用旧格式时，脚本不能自动识别框内小图形。
 
 ### 平移分组与模型交付
 
@@ -36,19 +40,20 @@ description: 依据指定标签和中英对照表，更正科研图中的文字�
 ```bash
 python3 scripts/labelproof.py examples/case.json ../demo
 python3 scripts/labelproof.py examples/anonymous/case.json ../demo-anonymous
+python3 -B tests/revision.py
 python3 tests/verify.py
 python3 tests/anonymous.py
 python3 -B tests/translated.py
 ```
 
-平台安装路径为 `/skills/weekly-skill`。如实际输入结构与本工具一致，可直接运行第一条。否则在 `/app/work` 将实际材料逐项映射到 plan.json，运行第二条。两条选其一，输出目录需无同名文件。任务说明位置变化时传 `--task 实际路径`。
+平台安装路径为 `/skills/weekly-skill`。如实际输入结构与本工具一致，可直接运行第一条。否则在 `/app/work` 将实际材料逐项映射到 plan.json，运行第二条。两条选其一，输出目录需无同名文件。本地格式的计划须沿用原图，保留原保护区，只能在各自原授权框内缩小或保持编辑框。不要通过改变原图、删除保护区、重写原案等方式重试。单版本本地格式还会逐项核对文字及语种顺序。遇到 plan_conflict 先回查原材料。对其他格式、多版本或匿名映射仍须逐项人工对照。任务说明位置变化时传 `--task 实际路径`。
 
 ```bash
 python3 /skills/weekly-skill/scripts/labelproof.py /input/case.json /app/output
 python3 /skills/weekly-skill/scripts/labelproof.py /input/case.json /app/work/review --plan /app/work/plan.json
 ```
 
-提交结果前，按实际文件名和数量将已核验图稿、核对清单和结果放到 `/app/output`。多版本使用分别命名的工作目录，核验后统一汇入同一个 `result.json`。保留原始 `case_id`。输出契约的路径、类型、嵌套和必填字段逐项按案例复查；仅顶层字段校验通过不能证明已完全满足契约。不得用空值填充未完成工作后声称成功。
+提交结果前，按实际文件名和数量将已核验图稿、核对清单和结果放到 `/app/output`。多版本使用分别命名的工作目录，核验后统一汇入同一个 `result.json`。保留原始 `case_id`。输出契约的路径、类型、嵌套和必填字段逐项按案例复查；本地脚本只校验 required、type、properties 和 items 的约定子集。核对 contract_check.missing 和 issues，并按实际要求复核路径、文件和其余条件。不得用空值填充未完成工作后声称成功。
 
 ## 案例要求生图模型时
 
